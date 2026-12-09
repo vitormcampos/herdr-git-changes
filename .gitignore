@@ -1,0 +1,7 @@
+# Arquivos gerados pelo Herdr ao carregar o mod (reescritos a cada start)
+gpui-kit.d.ts
+jsconfig.json
+
+# Erros e caches locais
+*.error
+.cache/
