@@ -27,5 +27,12 @@
   "discardFileOp": "Discard file",
   "discardChangesOp": "Discard changes",
   "commitFailed": "Commit failed: {error}",
-  "openFailed": "Could not open {path}: {error}"
+  "openFailed": "Could not open {path}: {error}",
+  "loadingDiff": "Loading diff…",
+  "noLongerChanged": "This file no longer has changes to show",
+  "binaryFile": "Binary file · no text diff",
+  "cannotPreviewFile": "Cannot preview this file (binary, too large, or unreadable)",
+  "noTextDiff": "No text diff",
+  "stageShort": "+ Stage",
+  "unstageShort": "− Unstage"
 }

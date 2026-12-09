@@ -27,5 +27,12 @@
   "discardFileOp": "Descartar arquivo",
   "discardChangesOp": "Descartar alterações",
   "commitFailed": "Commit falhou: {error}",
-  "openFailed": "Não consegui abrir {path}: {error}"
+  "openFailed": "Não consegui abrir {path}: {error}",
+  "loadingDiff": "Carregando diff…",
+  "noLongerChanged": "Este arquivo não tem mais alterações para mostrar",
+  "binaryFile": "Arquivo binário · sem diff de texto",
+  "cannotPreviewFile": "Não foi possível pré-visualizar este arquivo (binário, muito grande ou ilegível)",
+  "noTextDiff": "Sem diff de texto",
+  "stageShort": "+ Preparar",
+  "unstageShort": "− Remover"
 }

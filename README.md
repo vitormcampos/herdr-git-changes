@@ -2,8 +2,10 @@
 
 Um mod painel de alterações git para o [Herdr](https://herdr.dev): árvore
 staged/unstaged colapsável, stage/unstage por arquivo e por seção, commit só do
-que está preparado, discard com confirmação e abrir arquivo no sistema —
-sem seção de preview de diff.
+que está preparado, discard com confirmação e abrir arquivo no sistema.
+Clicar num arquivo abre o diff dele em aba própria (papel `viewer` do mesmo
+mod, reutilizando a aba se o arquivo já estiver aberto) — o painel não tem
+seção de preview de diff embutida.
 
 ## Uso
 

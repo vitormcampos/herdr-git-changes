@@ -8,8 +8,8 @@
 // somente sobre o arquivo/seção clicado, nunca um push ou reset amplo.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
-import { checking, spaces, panes, focused, exec, watchFolder, theme, window, props } from "herdr";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
+import { checking, spaces, panes, focused, exec, readTextFile, run, setShared, settings, shared, watchFolder, theme, window, props } from "herdr";
 import { t as tr, resolveLocale } from "./i18n.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
@@ -68,8 +68,42 @@ const literal = path => `:(literal)${path}`;
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+
+// Keep room for spacing marks and give wide glyphs at least two columns.
+function displayColumns(text) {
+  let columns = text.length;
+  for (const glyph of text.match(wideGlyph) ?? []) {
+    if (glyph.length === 1) columns++;
+  }
+  return columns;
+}
+
+// The diff was laid out for 11px text: 20px rows, 7px characters.
+const rowHeight = size => Math.ceil(size * 1.8), charWidth = size => size * 0.64;
+
+// Text draws a tab as nothing: pad each to the next 4-column stop.
+const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+
+// Numbers each diff line once, so a frame only draws the rows on screen.
+function diffRows(lines) {
+  let old = 0, next = 0;
+  return lines.map((line) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
+    const kind = line[0];
+    if (kind === "-") return { kind, number: old++, text: untab(line.slice(1)) || " " };
+    if (kind === "+") return { kind, number: next++, text: untab(line.slice(1)) || " " };
+    if (kind === " ") { old++; return { kind, number: next++, text: untab(line.slice(1)) || " " }; }
+    return { kind: "", text: line };
+  });
+}
+
 export default class HerdrGitChanges extends View {
   init(_props, cx) {
+    this.mode = props()?.mode === "viewer" ? "viewer" : "panel";
+    if (this.mode === "viewer") return this.initViewer(props() ?? {}, cx);
     this.files = []; this.message = ""; this.handle = cx.focus_handle();
     this.collapsed = new Set(); this.pendingDiscard = null; this.cols = null;
     // O InputState só existe depois que os textos JSON carregam: o placeholder
@@ -219,8 +253,192 @@ export default class HerdrGitChanges extends View {
   }
 
   pick(id, cx) {
-    this.open = this.open === id ? null : id; this.note = null;
+    const file = this.files.find((f) => f.id === id);
+    if (!file) return;
+    this.open = id; this.note = null; this.closed = false;
+    this.openViewer(file, cx);
     cx.notify();
+  }
+
+  openViewer(file, cx) {
+    if (!this.root || checking()) return;
+    const space = spaces().find((s) => s.active);
+    const existing = space?.tabs?.find((t) => t.name === file.path);
+    if (existing) { run("tab.select", { id: existing.id }); return; }
+    run("tab.new", {
+      name: file.path, mod: "herdr-git-changes",
+      props: { mode: "viewer", path: file.path, section: file.section, root: this.root, on: this.on },
+    });
+  }
+
+
+  // ---- papel viewer: diff do arquivo em aba propria (tab.new pelo painel) ----
+
+  initViewer(p, cx) {
+    this.vPath = p.path ?? ""; this.vSection = p.section === "staged" ? "staged" : "unstaged";
+    this.vRoot = p.root ?? null; this.vOn = p.on ?? null;
+    this.vRows = []; this.vLongest = 0; this.vGutter = 4; this.vAdd = 0; this.vDel = 0;
+    this.vMsg = null; this.vNote = null; this.vBusy = false; this.vLoading = false;
+    this.vPendingDiscard = false; this.vConflict = false; this.vFresh = false; this.vStatus = "";
+    this.vRequest = 0;
+    if (!checking()) cx.spawn(async (cx) => { await resolveLocale(); cx.notify(); });
+    if (!this.vRoot || !this.vPath) { this.vMsg = tr("noFolder"); return; }
+    this.loadViewer(cx);
+    if (!this.vOn && !checking()) {
+      cx.spawn(async (cx) => {
+        try {
+          for (;;) {
+            const paths = await watchFolder(this.vRoot);
+            if (paths.length) this.loadViewer(cx);
+          }
+        } catch { /* o poll abaixo cobre */ }
+      });
+    }
+    cx.timer.every(3000, (cx) => { if (checking() || window()?.visible === false) return; this.loadViewer(cx); });
+  }
+
+  loadViewer(cx) {
+    if (this.vLoading || this.vBusy || !this.vRoot || !this.vPath || checking()) return;
+    const root = this.vRoot, on = this.vOn, path = this.vPath, request = ++this.vRequest;
+    this.vLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const st = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--", literal(path)]);
+        if (request !== this.vRequest) return;
+        const entry = st.stdout.split("\0").filter(Boolean)[0] ?? "";
+        const xy = entry.slice(0, 2);
+        this.vFresh = xy === "??";
+        this.vConflict = xy.includes("U") || xy === "AA" || xy === "DD";
+        const hasStaged = !this.vFresh && !this.vConflict && xy[0] !== " ";
+        const hasUnstaged = this.vFresh || this.vConflict || xy[1] !== " ";
+        if (!hasStaged && !hasUnstaged) {
+          this.vRows = []; this.vStatus = ""; this.vAdd = this.vDel = 0;
+          this.vMsg = tr("noLongerChanged");
+          return;
+        }
+        if (this.vSection === "staged" && !hasStaged) this.vSection = "unstaged";
+        if (this.vSection === "unstaged" && !hasUnstaged) this.vSection = "staged";
+        this.vStatus = this.vConflict ? "U" : this.vFresh ? "?" : (this.vSection === "staged" ? xy[0] : xy[1]);
+        this.vMsg = null;
+        let lines;
+        if (this.vFresh) {
+          const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+          if (request !== this.vRequest) return;
+          if (text === null) lines = [tr("cannotPreviewFile")];
+          else if (text.includes("\0")) lines = [tr("binaryFile")];
+          else {
+            const added = countLines(text);
+            lines = [`@@ -0,0 +1,${added} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
+          }
+        } else {
+          const head = await git(["rev-parse", "--verify", "HEAD"]);
+          const base = this.vSection === "staged" ? (head.code === 0 ? ["diff", "HEAD"] : ["diff", "--cached"]) : ["diff"];
+          const r = await git([...base, "--no-ext-diff", "--no-textconv", "--no-color", "--", literal(path)]);
+          if (request !== this.vRequest) return;
+          if (r.code !== 0) throw new Error(r.stderr);
+          const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex(l => l.startsWith("@@"));
+          lines = first < 0 ? [tr("noTextDiff")] : all.slice(first);
+        }
+        if (request !== this.vRequest) return;
+        this.setViewerLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+      } catch (e) { if (request === this.vRequest) this.vNote = String(e); }
+      finally {
+        if (request === this.vRequest) this.vLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  setViewerLines(lines) {
+    this.vRows = diffRows(lines);
+    this.vLongest = Math.max(0, ...this.vRows.map(row => displayColumns(row.text)));
+    this.vGutter = Math.max(4, String(Math.max(0, ...this.vRows.map(row => row.number ?? 0))).length);
+    this.vAdd = this.vRows.filter(r => r.kind === "+").length;
+    this.vDel = this.vRows.filter(r => r.kind === "-").length;
+  }
+
+  viewerWrite(label, build, cx) {
+    if (this.vBusy || this.vLoading || !this.vRoot) return;
+    const root = this.vRoot, on = this.vOn;
+    this.vBusy = true; this.vNote = null; this.vPendingDiscard = false;
+    cx.spawn(async (cx) => {
+      try {
+        const args = await build(root, on);
+        if (!args) return;
+        const r = await exec("git", args, { cwd: root, on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        setShared("herdr-git-changes.refresh", Date.now());
+      } catch (e) { this.vNote = tr("opFailed", { label: tr(label), error: e }); }
+      finally { this.vBusy = false; this.loadViewer(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  viewerOperate(cx) {
+    if (this.vConflict || !this.vStatus) return;
+    if (this.vSection === "unstaged") {
+      this.viewerWrite("stageFile", () => ["add", "-A", "--", literal(this.vPath)], cx);
+    } else {
+      this.viewerWrite("unstageFile", async (root, on) => {
+        const head = await exec("git", ["rev-parse", "--verify", "HEAD"], { cwd: root, on });
+        return head.code === 0 ? ["reset", "-q", "HEAD", "--", literal(this.vPath)] : ["rm", "--cached", "-f", "--", literal(this.vPath)];
+      }, cx);
+    }
+  }
+
+  viewerConfirmDiscard(cx) {
+    if (this.vFresh) this.viewerWrite("discardFileOp", () => ["clean", "-f", "--", literal(this.vPath)], cx);
+    else this.viewerWrite("discardChangesOp", () => ["restore", "--worktree", "--", literal(this.vPath)], cx);
+  }
+
+  viewerOpenSystem(cx) {
+    if (!this.vRoot) return;
+    const abs = `${this.vRoot}/${this.vPath}`, on = this.vOn;
+    const platform = window()?.platform;
+    const [cmd, args] = platform === "macos" ? ["open", [abs]] : platform === "windows" ? ["explorer.exe", [abs]] : ["xdg-open", [abs]];
+    cx.spawn(async (cx) => {
+      try { await exec(cmd, args, { on }); }
+      catch (e) { this.vNote = tr("openFailed", { path: this.vPath, error: e }); cx.notify(); }
+    });
+  }
+
+  viewerGutterW(size) { return Math.ceil(this.vGutter * charWidth(size)) + 2; }
+
+  diffRow({ kind, number, text }, t, size) {
+    const height = rowHeight(size);
+    if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w_full().h(height).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .child(div().w(this.viewerGutterW(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+      .child(div().flex_1().min_w(0).truncate().child(text));
+  }
+
+  renderViewer(cx) {
+    const t = theme(), size = settings().font_size;
+    const idle = !this.vBusy && !this.vLoading;
+    const canAct = idle && !!this.vRoot && !!this.vStatus && !this.vConflict;
+    return v_flex().id("hgc-viewer").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().flex_1().min_w(0).truncate().child(this.vPath || tr("noFolder")))
+        .child(div().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(tr(this.vSection === "staged" ? "staged" : "unstaged")))
+        .child(div().text_size(11).text_color(t.ansi2).child(`+${this.vAdd}`))
+        .child(div().text_size(11).text_color(t.ansi1).child(`−${this.vDel}`))
+        .child(this.smallButton("hgc-viewer-open", "↗", t, !!this.vRoot, (c) => this.viewerOpenSystem(c)))
+        .when(this.vSection === "unstaged" && !this.vConflict && !!this.vStatus, (e) => e.child(this.smallButton("hgc-viewer-discard", "↺", t, canAct, (c) => { this.vPendingDiscard = true; c.notify(); })))
+        .child(this.smallButton("hgc-viewer-act", this.vSection === "staged" ? tr("unstageShort") : tr("stageShort"), t, canAct, (c) => this.viewerOperate(c))))
+      .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .child(div().id("hgc-viewer-x").size_full().overflow_x_scrollbar()
+          .child(div().w_full().min_w(Math.max(300, this.vLongest * charWidth(size) + this.viewerGutterW(size) + 20)).h_full().child(v_virtual_list("hgc-viewer-diff", this.vRows.length, rowHeight(size), (i) => String(i),
+            (range) => this.vRows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
+        .child(Scrollbar.vertical("hgc-viewer-diff").viewport_from_layout().absolute().inset_0())
+        .when(!this.vRows.length, (e) => e.child(div().absolute().top(10).px(14).text_size(12).text_color(t.dim).child(this.vMsg || (this.vLoading ? tr("loadingDiff") : tr("noTextDiff"))))))
+      .when(this.vPendingDiscard, (e) => e.child(h_flex().px(12).py(8).gap(8).items_center().border_t(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(this.vFresh ? tr("discardRemoveFile", { path: this.vPath }) : tr("discardChangesConfirm", { path: this.vPath })))
+        .child(this.smallButton("hgc-viewer-discard-cancel", tr("cancel"), t, true, (c) => { this.vPendingDiscard = false; c.notify(); }))
+        .child(div().id("hgc-viewer-discard-confirm").px(8).py(2).rounded(5).bg(t.ansi1).text_color("#ffffff").text_size(11).cursor_pointer()
+          .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+          .on_click((_e, cx2) => { cx2.stop_propagation(); this.viewerConfirmDiscard(cx2); }).child(tr("discard")))))
+      .when(Boolean(this.vNote), (e) => e.child(div().px(12).py(6).text_size(11).text_color(t.ansi1).child(this.vNote)));
   }
 
   // One write at a time; the caller re-checks the file still belongs to the shown repo.
@@ -342,6 +560,15 @@ export default class HerdrGitChanges extends View {
   }
 
   render(cx) {
+    return this.mode === "viewer" ? this.renderViewer(cx) : this.renderPanel(cx);
+  }
+
+  renderPanel(cx) {
+    const sharedRefresh = shared("herdr-git-changes.refresh");
+    if (sharedRefresh && sharedRefresh !== this.lastSharedRefresh) {
+      this.lastSharedRefresh = sharedRefresh;
+      if (this.context && !this.loading && !this.busy) this.refresh(cx, true);
+    }
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
