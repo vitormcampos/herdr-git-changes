@@ -8,7 +8,7 @@
 // somente sobre o arquivo/seção clicado, nunca um push ou reset amplo.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { checking, spaces, panes, focused, exec, readTextFile, run, setShared, settings, shared, watchFolder, theme, window, props } from "herdr";
 import { t as tr, resolveLocale } from "./i18n.js";
 
@@ -105,7 +105,7 @@ export default class HerdrGitChanges extends View {
     this.mode = props()?.mode === "viewer" ? "viewer" : "panel";
     if (this.mode === "viewer") return this.initViewer(props() ?? {}, cx);
     this.files = []; this.message = ""; this.handle = cx.focus_handle();
-    this.collapsed = new Set(); this.pendingDiscard = null; this.cols = null;
+    this.collapsed = new Set(); this.sectionCollapsed = new Set(); this.pendingDiscard = null; this.cols = null;
     // O InputState só existe depois que os textos JSON carregam: o placeholder
     // é fixado na criação, então criá-lo antes mostraria a chave crua.
     this.input = null;
@@ -172,7 +172,7 @@ export default class HerdrGitChanges extends View {
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.open = null;
       this.message = ""; this.input?.set_value(""); this.error = null; this.note = null; this.closed = false; this.limited = false;
-      this.loading = false; this.collapsed.clear(); this.pendingDiscard = null;
+      this.loading = false; this.collapsed.clear(); this.sectionCollapsed.clear(); this.pendingDiscard = null;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
     const context = this.context;
@@ -280,7 +280,7 @@ export default class HerdrGitChanges extends View {
     this.vRows = []; this.vLongest = 0; this.vGutter = 4; this.vAdd = 0; this.vDel = 0;
     this.vMsg = null; this.vNote = null; this.vBusy = false; this.vLoading = false;
     this.vPendingDiscard = false; this.vConflict = false; this.vFresh = false; this.vStatus = "";
-    this.vRequest = 0;
+    this.vRequest = 0; this.vHunks = null; this.vPatchHead = null;
     if (!checking()) cx.spawn(async (cx) => { await resolveLocale(); cx.notify(); });
     if (!this.vRoot || !this.vPath) { this.vMsg = tr("noFolder"); return; }
     this.loadViewer(cx);
@@ -313,14 +313,14 @@ export default class HerdrGitChanges extends View {
         const hasStaged = !this.vFresh && !this.vConflict && xy[0] !== " ";
         const hasUnstaged = this.vFresh || this.vConflict || xy[1] !== " ";
         if (!hasStaged && !hasUnstaged) {
-          this.vRows = []; this.vStatus = ""; this.vAdd = this.vDel = 0;
+          this.vRows = []; this.vStatus = ""; this.vAdd = this.vDel = 0; this.vHunks = null; this.vPatchHead = null;
           this.vMsg = tr("noLongerChanged");
           return;
         }
         if (this.vSection === "staged" && !hasStaged) this.vSection = "unstaged";
         if (this.vSection === "unstaged" && !hasUnstaged) this.vSection = "staged";
         this.vStatus = this.vConflict ? "U" : this.vFresh ? "?" : (this.vSection === "staged" ? xy[0] : xy[1]);
-        this.vMsg = null;
+        this.vMsg = null; this.vHunks = null; this.vPatchHead = null;
         let lines;
         if (this.vFresh) {
           const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
@@ -339,6 +339,15 @@ export default class HerdrGitChanges extends View {
           if (r.code !== 0) throw new Error(r.stderr);
           const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex(l => l.startsWith("@@"));
           lines = first < 0 ? [tr("noTextDiff")] : all.slice(first);
+          if (first >= 0) {
+            const headLines = all.slice(0, first).filter(l => l.startsWith("diff --git") || l.startsWith("--- ") || l.startsWith("+++ "));
+            this.vPatchHead = headLines.length ? headLines : [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`];
+            this.vHunks = [];
+            for (const line of all.slice(first)) {
+              if (line.startsWith("@@ ")) this.vHunks.push([line]);
+              else this.vHunks[this.vHunks.length - 1]?.push(line);
+            }
+          }
         }
         if (request !== this.vRequest) return;
         this.setViewerLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
@@ -352,6 +361,8 @@ export default class HerdrGitChanges extends View {
 
   setViewerLines(lines) {
     this.vRows = diffRows(lines);
+    let hi = -1;
+    for (const row of this.vRows) if (row.kind === "@") row.hunk = ++hi;
     this.vLongest = Math.max(0, ...this.vRows.map(row => displayColumns(row.text)));
     this.vGutter = Math.max(4, String(Math.max(0, ...this.vRows.map(row => row.number ?? 0))).length);
     this.vAdd = this.vRows.filter(r => r.kind === "+").length;
@@ -370,6 +381,26 @@ export default class HerdrGitChanges extends View {
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         setShared("herdr-git-changes.refresh", Date.now());
       } catch (e) { this.vNote = tr("opFailed", { label: tr(label), error: e }); }
+      finally { this.vBusy = false; this.loadViewer(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // Prepara um único hunk (unstaged): patch mínimo via git apply --cached,
+  // com o patch como argv de um sh (o exec do Herdr não aceita stdin).
+  stageHunk(index, cx) {
+    if (this.vSection !== "unstaged" || this.vConflict || this.vBusy || this.vLoading || !this.vRoot) return;
+    const hunk = this.vHunks?.[index];
+    if (!hunk || !this.vPatchHead) return;
+    const patch = [...this.vPatchHead, ...hunk].join("\n") + "\n";
+    const root = this.vRoot, on = this.vOn;
+    this.vBusy = true; this.vNote = null;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("sh", ["-c", 'f=$(mktemp) && printf %s "$1" > "$f" && git apply --cached "$f"; s=$?; rm -f "$f"; exit $s', "sh", patch], { cwd: root, on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        setShared("herdr-git-changes.refresh", Date.now());
+      } catch (e) { this.vNote = tr("opFailed", { label: tr("stageHunk"), error: e }); }
       finally { this.vBusy = false; this.loadViewer(cx); cx.notify(); }
     });
     cx.notify();
@@ -405,9 +436,19 @@ export default class HerdrGitChanges extends View {
 
   viewerGutterW(size) { return Math.ceil(this.vGutter * charWidth(size)) + 2; }
 
-  diffRow({ kind, number, text }, t, size) {
+  diffRow({ kind, number, text, hunk }, t, size, cx) {
     const height = rowHeight(size);
-    if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    if (kind === "@") {
+      const head = h_flex().w_full().px(12).h(height).flex_none().items_center().gap(8).bg(t.raised).text_color(t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(text));
+      if (this.vSection === "unstaged" && !this.vConflict && hunk !== undefined && this.vHunks?.[hunk]) {
+        head.child(div().id(`hgc-hunk-${hunk}`).px(6).py(1).rounded(5).border_1().border_color(t.border).text_size(10)
+          .text_color(this.vBusy || this.vLoading ? t.dim : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+          .on_click((_e, cx2) => { cx2.stop_propagation(); this.stageHunk(hunk, cx2); }).child(tr("stageHunk")));
+      }
+      return head;
+    }
     return h_flex().w_full().h(height).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(this.viewerGutterW(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
@@ -428,9 +469,9 @@ export default class HerdrGitChanges extends View {
         .child(this.smallButton("hgc-viewer-act", this.vSection === "staged" ? tr("unstageShort") : tr("stageShort"), t, canAct, (c) => this.viewerOperate(c))))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(div().id("hgc-viewer-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(Math.max(300, this.vLongest * charWidth(size) + this.viewerGutterW(size) + 20)).h_full().child(v_virtual_list("hgc-viewer-diff", this.vRows.length, rowHeight(size), (i) => String(i),
-            (range) => this.vRows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
-        .child(Scrollbar.vertical("hgc-viewer-diff").viewport_from_layout().absolute().inset_0())
+          .child(div().w_full().min_w(Math.max(300, this.vLongest * charWidth(size) + this.viewerGutterW(size) + 20)).h_full()
+            .child(v_flex().id("hgc-viewer-list").size_full().overflow_y_scroll().children(this.vRows.map((row) => this.diffRow(row, t, size, cx))))))
+        .child(Scrollbar.vertical("hgc-viewer-list").absolute().inset_0())
         .when(!this.vRows.length, (e) => e.child(div().absolute().top(10).px(14).text_size(12).text_color(t.dim).child(this.vMsg || (this.vLoading ? tr("loadingDiff") : tr("noTextDiff"))))))
       .when(this.vPendingDiscard, (e) => e.child(h_flex().px(12).py(8).gap(8).items_center().border_t(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(this.vFresh ? tr("discardRemoveFile", { path: this.vPath }) : tr("discardChangesConfirm", { path: this.vPath })))
@@ -534,6 +575,13 @@ export default class HerdrGitChanges extends View {
       }
       node.files.push({ file, name });
     }
+    const annotate = (node) => {
+      let n = node.files.length;
+      for (const d of node.dirs.values()) n += annotate(d);
+      node.count = n;
+      return n;
+    };
+    annotate(root);
     const rows = [];
     const walk = (node, depth) => {
       for (const dir of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -575,7 +623,7 @@ export default class HerdrGitChanges extends View {
     const staged = this.files.filter(f => f.section === "staged");
     const enabled = Boolean(this.message.trim() && this.root && staged.length && !this.busy && !this.loading);
     const bare = props()?.bare === true;
-    const tree = ["staged", "unstaged"].flatMap(section => [{ section, heading: true }, ...this.treeRows(section).map(row => ({ ...row, section }))]);
+    const tree = ["staged", "unstaged"].flatMap(section => [{ section, heading: true }, ...(this.sectionCollapsed.has(section) ? [] : this.treeRows(section).map(row => ({ ...row, section })))]);
     const discardFile = this.files.find(f => f.id === this.pendingDiscard?.id);
     const idle = !this.busy && !this.loading;
 
@@ -614,12 +662,25 @@ export default class HerdrGitChanges extends View {
         if (heading) {
           const entries = this.files.filter(x => x.section === section);
           const add = entries.reduce((n, x) => n + x.add, 0), del = entries.reduce((n, x) => n + x.del, 0);
-          const head = h_flex().h(28).px(8).items_center().gap(8)
+          const sectionOff = this.sectionCollapsed.has(section);
+          let head = h_flex().h(28).px(8).items_center().gap(8).rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx2) => { if (sectionOff) this.sectionCollapsed.delete(section); else this.sectionCollapsed.add(section); cx2.notify(); })
+            .child(div().w(14).flex_none().text_color(t.dim).child(sectionOff ? "▸" : "▾"))
             .child(div().font_semibold().child(section === "staged" ? tr("staged") : tr("unstaged")))
             .child(div().text_color(t.muted).text_size(11).child(String(entries.length)))
             .child(div().flex_1())
             .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`))
             .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`));
+          const dirPaths = [...new Set(entries.flatMap((f) => {
+            const parts = f.path.split("/"), out = []; let pre = "";
+            for (let i = 0; i < parts.length - 1; i++) { pre = pre ? `${pre}/${parts[i]}` : parts[i]; out.push(fileKey(section, pre)); }
+            return out;
+          }))];
+          const allCollapsed = dirPaths.length > 0 && dirPaths.every((k) => this.collapsed.has(k));
+          if (dirPaths.length) head = head.child(this.smallButton(`hgc-collapse-all-${section}`, allCollapsed ? tr("expandAll") : tr("collapseAll"), t, true, (c) => {
+            if (allCollapsed) dirPaths.forEach((k) => this.collapsed.delete(k)); else dirPaths.forEach((k) => this.collapsed.add(k));
+            c.notify();
+          }));
           if (section === "unstaged" && entries.length) return head.child(this.smallButton("hgc-stage-all", tr("stageAll"), t, idle, (c) => this.operateSection("unstaged", c)));
           if (section === "staged" && entries.length && this.hasHead) return head.child(this.smallButton("hgc-unstage-all", tr("unstageAll"), t, idle, (c) => this.operateSection("staged", c)));
           return head;
@@ -629,7 +690,8 @@ export default class HerdrGitChanges extends View {
           return h_flex().id(`hgc-dir-${dirId}`).h(28).flex_none().pl(8 + depth * 16).pr(8).gap(8).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx2) => { if (this.collapsed.has(dirId)) this.collapsed.delete(dirId); else this.collapsed.add(dirId); cx2.notify(); })
             .child(div().w(14).flex_none().text_color(t.dim).child(this.collapsed.has(dirId) ? "▸" : "▾"))
-            .child(div().flex_1().min_w(0).truncate().font_medium().child(dir.name));
+            .child(div().flex_1().min_w(0).truncate().font_medium().child(dir.name))
+            .child(div().text_size(10).text_color(t.dim).child(String(dir.count ?? 0)));
         }
         return fileRow(f, name, depth, section);
       })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? tr("loadingChanges") : this.root ? tr("noChanges") : tr("noFolder"))))))

@@ -34,5 +34,8 @@
   "cannotPreviewFile": "Cannot preview this file (binary, too large, or unreadable)",
   "noTextDiff": "No text diff",
   "stageShort": "+ Stage",
-  "unstageShort": "− Unstage"
+  "unstageShort": "− Unstage",
+  "stageHunk": "+ hunk",
+  "collapseAll": "Collapse",
+  "expandAll": "Expand"
 }

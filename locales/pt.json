@@ -34,5 +34,8 @@
   "cannotPreviewFile": "Não foi possível pré-visualizar este arquivo (binário, muito grande ou ilegível)",
   "noTextDiff": "Sem diff de texto",
   "stageShort": "+ Preparar",
-  "unstageShort": "− Remover"
+  "unstageShort": "− Remover",
+  "stageHunk": "+ bloco",
+  "collapseAll": "Recolher",
+  "expandAll": "Expandir"
 }
