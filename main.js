@@ -7,7 +7,7 @@
 // disparar o próprio watch; escritas são stage/unstage/commit/restore/clean
 // somente sobre o arquivo/seção clicado, nunca um push ou reset amplo.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { checking, spaces, panes, focused, exec, readTextFile, run, setShared, settings, shared, watchFolder, theme, window, props } from "herdr";
 import { t as tr, loadMessages, messagesLoaded } from "./i18n.js";
@@ -58,9 +58,16 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const all = panes();
+  const pane = f?.pane ? all.find(p => p.pane === f.pane) : null;
+  // Pane de mod focado (ex.: aba-viewer do git-changes) não tem cwd: sem isto o
+  // fallback caía em space.folder (pasta onde o space foi criado) e o painel
+  // trocava de projeto. Herdar de um terminal da mesma aba, ou do space.
+  const tabPane = !pane?.cwd && f?.tab ? all.find(p => p.tab === f.tab && p.terminal && p.cwd) : null;
+  const tabIds = !tabPane && !pane?.cwd ? new Set((space?.tabs ?? []).map(t => t.id)) : null;
+  const spacePane = tabIds ? all.find(p => p.terminal && p.cwd && tabIds.has(p.tab)) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  return { cwd: pane?.cwd || tabPane?.cwd || spacePane?.cwd || f?.cwd || space?.folder, on };
 }
 const key = () => JSON.stringify(location());
 const fileKey = (section, path) => JSON.stringify([section, path]);
@@ -111,21 +118,37 @@ export default class HerdrGitChanges extends View {
     this.input = null;
     if (!checking()) cx.spawn(async (cx) => {
       for (let attempt = 0; attempt < 3 && !messagesLoaded(); attempt++) await loadMessages();
-      if (!this.input) {
-        this.input = InputState.new({ placeholder: tr("commitPlaceholder") });
-        this.input.on("change", (_e, cx2) => {
-          const hadMessage = Boolean(this.message.trim());
-          this.message = this.input.value();
-          if (hadMessage !== Boolean(this.message.trim())) cx2.notify();
-        });
-        this.input.on("submit", (_e, cx2) => this.commit(cx2));
-        this.input.on("focus", (_e, cx2) => { this.typing = true; cx2.notify(); });
-        this.input.on("blur", (_e, cx2) => { this.typing = false; cx2.notify(); });
-      }
+      if (!this.input) this.makeCommitInput();
       cx.notify();
     });
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
+  }
+
+  makeCommitInput() {
+    this.input = InputState.new({ placeholder: tr("commitPlaceholder") });
+    this.input.on("change", (_e, cx2) => {
+      const hadMessage = Boolean(this.message.trim());
+      this.message = this.liveCommitInput()?.value() ?? this.message;
+      if (hadMessage !== Boolean(this.message.trim())) cx2.notify();
+    });
+    this.input.on("submit", (_e, cx2) => this.commit(cx2));
+    this.input.on("focus", (_e, cx2) => { this.typing = true; cx2.notify(); });
+    this.input.on("blur", (_e, cx2) => { this.typing = false; cx2.notify(); });
+  }
+
+  // O framework libera o InputState quando o elemento sai da árvore (painel
+  // oculto/troca de child no stack); usar um estado liberado faz o render
+  // falhar e o painel congela no último frame bom (projeto anterior). Sondar
+  // antes de usar e recriar no refreshIfDue mantém o painel dinâmico.
+  liveCommitInput() {
+    if (!this.input) return null;
+    try { this.input.value(); return this.input; }
+    catch { this.input = null; return null; }
+  }
+
+  resetCommitInput() {
+    try { this.input?.set_value(""); } catch { this.input = null; }
   }
 
   refreshIfDue(cx) {
@@ -133,6 +156,7 @@ export default class HerdrGitChanges extends View {
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
     if (!context) return;
+    if (!this.liveCommitInput() && !checking() && messagesLoaded()) this.makeCommitInput();
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
     if (!active || this.loading || this.busy) return;
     const now = Date.now();
@@ -171,7 +195,7 @@ export default class HerdrGitChanges extends View {
     if (visiting) {
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.open = null;
-      this.message = ""; this.input?.set_value(""); this.error = null; this.note = null; this.closed = false; this.limited = false;
+      this.message = ""; this.resetCommitInput(); this.error = null; this.note = null; this.closed = false; this.limited = false;
       this.loading = false; this.collapsed.clear(); this.sectionCollapsed.clear(); this.pendingDiscard = null;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
@@ -564,7 +588,7 @@ export default class HerdrGitChanges extends View {
       try {
         const r = await exec("git", ["commit", "-m", message], { cwd: root, on });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        if (this.current(context) && this.message.trim() === message) { this.message = ""; this.input?.set_value(""); }
+        if (this.current(context) && this.message.trim() === message) { this.message = ""; this.resetCommitInput(); }
       } catch (e) { if (this.current(context)) this.note = tr("commitFailed", { error: e }); }
       finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
     });
@@ -621,6 +645,7 @@ export default class HerdrGitChanges extends View {
   }
 
   renderPanel(cx) {
+    const commitInput = this.liveCommitInput();
     const sharedRefresh = shared("herdr-git-changes.refresh");
     if (sharedRefresh && sharedRefresh !== this.lastSharedRefresh) {
       this.lastSharedRefresh = sharedRefresh;
@@ -672,7 +697,7 @@ export default class HerdrGitChanges extends View {
           const sectionOff = this.sectionCollapsed.has(section);
           let head = h_flex().h(28).px(8).items_center().gap(8).rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx2) => { if (sectionOff) this.sectionCollapsed.delete(section); else this.sectionCollapsed.add(section); cx2.notify(); })
-            .child(div().w(14).flex_none().text_color(t.dim).child(sectionOff ? "▸" : "▾"))
+            .child(svg(`mods/herdr-git-changes/chevron-${sectionOff ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
             .child(div().font_semibold().child(section === "staged" ? tr("staged") : tr("unstaged")))
             .child(div().text_color(t.muted).text_size(11).child(String(entries.length)))
             .child(div().flex_1())
@@ -696,7 +721,7 @@ export default class HerdrGitChanges extends View {
           const dirId = fileKey(section, dir.path);
           return h_flex().id(`hgc-dir-${dirId}`).h(28).flex_none().pl(8 + depth * 16).pr(8).gap(8).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx2) => { if (this.collapsed.has(dirId)) this.collapsed.delete(dirId); else this.collapsed.add(dirId); cx2.notify(); })
-            .child(div().w(14).flex_none().text_color(t.dim).child(this.collapsed.has(dirId) ? "▸" : "▾"))
+            .child(svg(`mods/herdr-git-changes/chevron-${this.collapsed.has(dirId) ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
             .child(div().flex_1().min_w(0).truncate().font_medium().child(dir.name))
             .child(div().text_size(10).text_color(t.dim).child(String(dir.count ?? 0)));
         }
@@ -712,7 +737,7 @@ export default class HerdrGitChanges extends View {
           .on_click((_e, cx2) => { cx2.stop_propagation(); this.confirmDiscard(cx2); }).child(tr("discard")))))
       .when(Boolean(this.error || this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note || this.error)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-        .child(div().id("hgc-commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx2) => cx2.stop_propagation()).child(this.input ? Input.new(this.input).h_full().text_size(12).text_color(t.foreground) : div().text_size(12).text_color(t.dim).child(tr("commitPlaceholder"))))
+        .child(div().id("hgc-commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx2) => cx2.stop_propagation()).child(commitInput ? Input.new(commitInput).h_full().text_size(12).text_color(t.foreground) : div().text_size(12).text_color(t.dim).child(tr("commitPlaceholder"))))
         .child(div().id("hgc-commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx2) => this.commit(cx2)).child(this.busy ? tr("committing") : tr("commit"))));
   }
 }
