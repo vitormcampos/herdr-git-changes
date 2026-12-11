@@ -4,19 +4,23 @@
 // readTextFile + JSON.parse (o padrão que o better-icons usava para o
 // icons.json), com cache em nível de módulo compartilhado pelas cópias.
 // Salvar um locales/*.json recarrega o mod, então editar tradução é ao vivo.
-// Não há API de locale no Herdr: detectamos de $LC_ALL > $LC_MESSAGES > $LANG
-// via exec e publicamos em shared("herdr.locale"), lido por toda a coleção.
-// Ordem: props.locale do layout > shared > detecção > "en".
+//
+// Idioma: o Herdr (ainda) não expõe o idioma da UI/sessão aos mods — sondado em
+// runtime, settings() não tem nenhuma chave de locale/language. Portanto NÃO
+// fazemos detecção automática por ambiente do sistema operacional: se não há
+// config no Herdr, o padrão é inglês. A única fonte hoje é a config do próprio
+// layout: props.locale ("pt" | "en") na cópia do bloco. Quando o Herdr expuser
+// o idioma (ex.: via settings()), a detecção entra em locale() no lugar do
+// fallback — mantendo os JSONs e o load como estão.
 // Uso: t("chave") / t("chave", { name, count }); count === 1 usa "chave.one".
 // Antes do load terminar (primeiro frame) ou em `herdr-app check`, t() devolve
 // a própria chave — quem chama em init deve esperar loadMessages() (o main.js
-// cria o InputState só depois do resolveLocale()).
+// cria o InputState só depois do load).
 
-import { appHome, checking, exec, props, readTextFile, setShared, shared, window } from "herdr";
+import { appHome, checking, props, readTextFile } from "herdr";
 
 export const SUPPORTED = ["pt", "en"];
 export const DEFAULT_LOCALE = "en";
-export const SHARED_KEY = "herdr.locale";
 const MOD = "herdr-git-changes";
 
 let cache = null;
@@ -27,37 +31,33 @@ export async function loadMessages() {
   if (checking()) return {};
   pending ??= (async () => {
     const out = {};
+    let ok = false;
     for (const lang of SUPPORTED) {
       try {
         const raw = await readTextFile(`${appHome()}/mods/${MOD}/locales/${lang}.json`);
         out[lang] = raw ? JSON.parse(raw) : {};
+        if (Object.keys(out[lang]).length) ok = true;
       } catch {
         out[lang] = {};
       }
     }
-    cache = out;
+    // Só cacheia sucesso: um load falho (ex.: cópia fechada no meio da leitura,
+    // que cancela os pending calls) não pode envenenar o módulo para sempre.
+    if (ok) cache = out;
     return out;
   })();
-  return pending;
+  const out = await pending;
+  if (!cache) pending = null;
+  return out;
 }
 
 export function messagesLoaded() {
   return cache !== null;
 }
 
-const fromTag = (tag) => {
-  const norm = String(tag ?? "").trim().toLowerCase().replace(/_/g, "-");
-  if (norm.startsWith("pt")) return "pt";
-  if (norm.startsWith("en")) return "en";
-  return null;
-};
-
 export function locale() {
   const picked = props()?.locale;
-  if (SUPPORTED.includes(picked)) return picked;
-  const saved = shared(SHARED_KEY);
-  if (SUPPORTED.includes(saved)) return saved;
-  return DEFAULT_LOCALE;
+  return SUPPORTED.includes(picked) ? picked : DEFAULT_LOCALE;
 }
 
 export function t(key, vars) {
@@ -66,23 +66,4 @@ export function t(key, vars) {
   if (vars?.count === 1) text = cache?.[loc]?.[`${key}.one`] ?? cache?.[DEFAULT_LOCALE]?.[`${key}.one`] ?? text;
   text ??= key;
   return vars ? text.replace(/\{(\w+)\}/g, (_m, k) => String(vars[k] ?? "")) : text;
-}
-
-// Carrega os textos e depois publica o locale detectado (se ainda não houver
-// escolha salva): o redesenho disparado pelo setShared já encontra os textos.
-export async function resolveLocale() {
-  await loadMessages();
-  if (checking()) return locale();
-  const saved = shared(SHARED_KEY);
-  if (SUPPORTED.includes(saved)) return saved;
-  let lang = null;
-  try {
-    const r = window()?.platform === "windows"
-      ? await exec("powershell.exe", ["-NoProfile", "-Command", "[Console]::Write(@($env:LC_ALL, $env:LC_MESSAGES, $env:LANG | Where-Object { $_ })[0])"])
-      : await exec("sh", ["-c", 'printf %s "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"']);
-    lang = r.code === 0 ? fromTag(r.stdout) : null;
-  } catch { /* sem ambiente legível: vale o padrão */ }
-  const found = lang ?? DEFAULT_LOCALE;
-  setShared(SHARED_KEY, found);
-  return found;
 }

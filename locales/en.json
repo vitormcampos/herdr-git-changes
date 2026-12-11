@@ -37,5 +37,10 @@
   "unstageShort": "− Unstage",
   "stageHunk": "+ hunk",
   "collapseAll": "Collapse",
-  "expandAll": "Expand"
+  "expandAll": "Expand",
+  "lineTruncated": "… (line truncated)",
+  "modeOnlyChange": "Only the file mode changed",
+  "conflictUnresolved": "Unresolved conflict — resolve it in the terminal/editor and the diff will reappear",
+  "discardKeepsStaged": "The staged part will be kept.",
+  "openInSystem": "Open in system"
 }

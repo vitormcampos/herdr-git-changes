@@ -5,7 +5,10 @@ staged/unstaged colapsável, stage/unstage por arquivo e por seção, commit só
 que está preparado, discard com confirmação e abrir arquivo no sistema.
 Clicar num arquivo abre o diff dele em aba própria (papel `viewer` do mesmo
 mod, reutilizando a aba se o arquivo já estiver aberto) — o painel não tem
-seção de preview de diff embutida.
+seção de preview de diff embutida. No viewer, cada hunk `@@` da seção
+não preparada tem botão `+ bloco` que prepara só aquele bloco
+(`git apply --cached` com patch mínimo). A árvore colapsa por pasta,
+por seção e tudo de uma vez (botão Recolher/Expandir no heading).
 
 ## Uso
 

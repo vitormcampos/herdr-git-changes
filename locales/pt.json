@@ -37,5 +37,10 @@
   "unstageShort": "− Remover",
   "stageHunk": "+ bloco",
   "collapseAll": "Recolher",
-  "expandAll": "Expandir"
+  "expandAll": "Expandir",
+  "lineTruncated": "… (linha truncada)",
+  "modeOnlyChange": "Apenas o modo do arquivo mudou",
+  "conflictUnresolved": "Conflito não resolvido — resolva no terminal/editor e o diff volta aqui",
+  "discardKeepsStaged": "A parte já preparada será mantida.",
+  "openInSystem": "Abrir no sistema"
 }
